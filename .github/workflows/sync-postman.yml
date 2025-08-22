@@ -1,0 +1,110 @@
+name: Sync Postman Collection
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  sync-postman:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find Postman collection file
+        id: find-collection
+        run: |
+          # Procura por arquivos *-postman.json
+          COLLECTION_FILE=$(find . -maxdepth 1 -name "*-postman.json" | head -1)
+          
+          if [ -z "$COLLECTION_FILE" ]; then
+            echo "❌ Nenhum arquivo *-postman.json encontrado!"
+            echo "📝 Crie um arquivo seguindo o padrão: projeto-postman.json"
+            exit 1
+          fi
+          
+          # Remove o ./ do início
+          COLLECTION_FILE=${COLLECTION_FILE#./}
+          echo "✅ Collection encontrada: $COLLECTION_FILE"
+          echo "collection_file=$COLLECTION_FILE" >> $GITHUB_OUTPUT
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq
+          pip3 install pynacl
+
+      - name: Sync with Postman
+        env:
+          POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+          COLLECTION_UID: ${{ secrets.COLLECTION_UID }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          COLLECTION_FILE: ${{ steps.find-collection.outputs.collection_file }}
+        run: |
+          echo "🔄 Sincronizando collection: $COLLECTION_FILE"
+          
+          # Tenta atualizar collection existente
+          if [ -n "$COLLECTION_UID" ]; then
+            echo "📝 Atualizando collection existente (UID: $COLLECTION_UID)..."
+            
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              -X PUT "https://api.getpostman.com/collections/$COLLECTION_UID" \
+              -H "X-Api-Key: $POSTMAN_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d @$COLLECTION_FILE)
+            
+            if [ "$STATUS" -eq 200 ]; then
+              echo "✅ Collection atualizada com sucesso!"
+              exit 0
+            else
+              echo "⚠️ Falha ao atualizar (Status: $STATUS). Tentando criar nova..."
+            fi
+          fi
+
+          # Cria nova collection
+          echo "🆕 Criando nova collection..."
+          RESPONSE=$(curl -s -X POST "https://api.getpostman.com/collections" \
+            -H "X-Api-Key: $POSTMAN_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d @$COLLECTION_FILE)
+
+          NEW_UID=$(echo "$RESPONSE" | jq -r '.collection.uid // empty')
+
+          if [ -n "$NEW_UID" ]; then
+            echo "✅ Collection criada com UID: $NEW_UID"
+            
+            # Salva UID como secret
+            echo "💾 Salvando UID como secret..."
+            
+            PUB_KEY_JSON=$(curl -s -H "Authorization: token $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPO/actions/secrets/public-key")
+            
+            KEY_ID=$(echo $PUB_KEY_JSON | jq -r .key_id)
+            PUBLIC_KEY=$(echo $PUB_KEY_JSON | jq -r .key)
+
+            ENCRYPTED_UID=$(python3 -c "
+import base64
+import nacl.encoding
+import nacl.public
+pubkey = nacl.public.PublicKey('$PUBLIC_KEY', nacl.encoding.Base64Encoder)
+sealed_box = nacl.public.SealedBox(pubkey)
+encrypted = sealed_box.encrypt(b'$NEW_UID')
+print(base64.b64encode(encrypted).decode())
+")
+
+            curl -s -X PUT \
+              -H "Authorization: token $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPO/actions/secrets/COLLECTION_UID" \
+              -d "{\"encrypted_value\":\"$ENCRYPTED_UID\",\"key_id\":\"$KEY_ID\"}"
+
+            echo "✅ Secret COLLECTION_UID salvo com sucesso!"
+          else
+            echo "❌ Falha ao criar collection"
+            echo "Response: $RESPONSE"
+            exit 1
+          fi
